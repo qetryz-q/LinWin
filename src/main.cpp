@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
@@ -24,11 +25,17 @@
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
 #endif
 #ifndef DWMWA_COLOR_DEFAULT
 #define DWMWA_COLOR_DEFAULT 0xFFFFFFFFu
+#endif
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
 #endif
 #ifndef SPI_GETACTIVEWINDOWTRACKING
 #define SPI_GETACTIVEWINDOWTRACKING 0x1000
@@ -59,6 +66,9 @@ constexpr UINT WM_APP_LOWER_WIN   = WM_APP + 5;
 
 constexpr UINT_PTR TIMER_RETILE   = 1;
 constexpr UINT_PTR TIMER_NEWWIN   = 2;
+constexpr UINT_PTR TIMER_WOBBLE   = 3;
+
+constexpr int kWobblePad = 110;
 
 enum MenuId : UINT {
     IDM_PAUSE = 1001,
@@ -66,8 +76,13 @@ enum MenuId : UINT {
     IDM_FFM,
     IDM_FFM_RAISE,
     IDM_ALT_DRAG,
+    IDM_WOBBLE,
     IDM_CURSOR_MON,
     IDM_BORDER,
+    IDM_CORNER_DEFAULT,
+    IDM_CORNER_ROUND,
+    IDM_CORNER_SMALL,
+    IDM_CORNER_SHARP,
     IDM_RETILE_NOW,
     IDM_OPEN_CFG,
     IDM_RELOAD_CFG,
@@ -88,15 +103,18 @@ enum HotkeyId : int {
 
 enum class DragMode : int { None = 0, Move = 1, Resize = 2 };
 
+// Matches DWM_WINDOW_CORNER_PREFERENCE: 0=Default, 1=DoNotRound(Sharp), 2=Round, 3=RoundSmall
 struct Config {
     bool enabled = true;
     bool altDrag = true;
+    bool wobbleDrag = true;
     bool focusFollowsMouse = true;
     bool ffmAutoRaise = false;
     DWORD ffmDelayMs = 90;
     bool cursorMonitorSpawn = true;
     bool autoTiling = false;
     bool activeBorder = true;
+    int cornerStyle = 2; // 0=default, 1=sharp, 2=round, 3=round_small
     COLORREF borderColor = RGB(0x89, 0xB4, 0xFA);
     int gapInner = 10;
     int gapOuter = 10;
@@ -108,7 +126,36 @@ struct Config {
     };
 };
 
+struct WobbleState {
+    bool active = false;
+    bool settling = false;
+    HWND targetHwnd = nullptr;
+    HWND overlayHwnd = nullptr;
+    bool origHadLayered = false;
+    int srcW = 0;
+    int srcH = 0;
+    int ovW = 0;
+    int ovH = 0;
+    std::vector<uint32_t> srcPixels;
+    HBITMAP ovBitmap = nullptr;
+    uint32_t* ovPixels = nullptr;
+    HDC ovDC = nullptr;
+    HGDIOBJ ovOldBmp = nullptr;
+
+    float headX = 0.0f;
+    float headY = 0.0f;
+    float tailX = 0.0f;
+    float tailY = 0.0f;
+    float velX = 0.0f;
+    float velY = 0.0f;
+    float grabRelY = 0.25f;
+    ULONGLONG lastTick = 0;
+    ULONGLONG releaseTick = 0;
+};
+
 Config g_cfg;
+WobbleState g_wobble;
+HINSTANCE g_hInst = nullptr;
 HWND g_msgWnd = nullptr;
 HICON g_trayIcon = nullptr;
 NOTIFYICONDATAW g_nid{};
@@ -118,13 +165,11 @@ HWINEVENTHOOK g_evDestroy = nullptr;
 HWINEVENTHOOK g_evFg = nullptr;
 HWINEVENTHOOK g_evMin = nullptr;
 
-// Original Windows focus-follows-mouse settings to restore on exit
 BOOL g_origFfmTracking = FALSE;
 BOOL g_origFfmZOrder = FALSE;
 DWORD g_origFfmTimeout = 0;
 bool g_savedFfmOrig = false;
 
-// Drag state shared between WH_MOUSE_LL and message loop
 std::atomic<int> g_dragMode{0};
 std::atomic<int> g_dragCurX{0};
 std::atomic<int> g_dragCurY{0};
@@ -132,14 +177,14 @@ std::atomic<bool> g_dragMovePending{false};
 HWND g_dragHwnd = nullptr;
 POINT g_dragStartPt{};
 RECT g_dragStartRect{};
-int g_resizeEdgeX = 0; // -1 left, 0 none, +1 right
-int g_resizeEdgeY = 0; // -1 top,  0 none, +1 bottom
+int g_resizeEdgeX = 0;
+int g_resizeEdgeY = 0;
 
-// Window tracking
 std::set<HWND> g_seenWindows;
 std::set<HWND> g_pendingNewWindows;
 std::set<HWND> g_floatingWindows;
 std::set<HWND> g_borderedWindows;
+std::set<HWND> g_roundedWindows;
 std::set<HWND> g_pinnedWindows;
 std::map<HMONITOR, HWND> g_masterPerMonitor;
 HWND g_lastBorderedFg = nullptr;
@@ -207,7 +252,7 @@ bool IsSystemShellClass(const std::wstring& cls) {
         L"ForegroundStaging", L"TaskListThumbnailWnd",
         L"NotifyIconOverflowWindow", L"TopLevelWindowForOverflowXamlIsland",
         L"Xaml_WindowedPopupClass", L"tooltips_class32", L"#32768",
-        L"TaskSwitcherWnd", L"TaskSwitcherOverlayWnd"
+        L"TaskSwitcherWnd", L"TaskSwitcherOverlayWnd", L"LinWinWobbleOverlay"
     };
     return kSkip.find(cls) != kSkip.end();
 }
@@ -227,7 +272,8 @@ bool IsFullscreenWindow(HWND hwnd) {
 }
 
 bool IsDraggableWindow(HWND hwnd) {
-    if (!hwnd || hwnd == g_msgWnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+    if (!hwnd || hwnd == g_msgWnd || hwnd == g_wobble.overlayHwnd) return false;
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
     if (IsCloaked(hwnd)) return false;
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     if (style & WS_CHILD) return false;
@@ -246,16 +292,13 @@ bool IsTileableWindow(HWND hwnd) {
     if (exStyle & WS_EX_TOOLWINDOW) return false;
     if (exStyle & WS_EX_NOACTIVATE) return false;
     if (GetWindow(hwnd, GW_OWNER) != nullptr && !(exStyle & WS_EX_APPWINDOW)) return false;
-
-    // Must be resizable or maximizable (skips small fixed popups/dialogs)
     if (!(style & WS_THICKFRAME) && !(style & WS_MAXIMIZEBOX)) return false;
 
     std::wstring cls = GetClassNameStr(hwnd);
-    if (cls == L"#32770") return false; // Standard modal dialogs stay floating
+    if (cls == L"#32770") return false;
 
     std::wstring proc = GetProcessNameLower(hwnd);
     if (!proc.empty() && g_cfg.ignoreProcesses.count(proc)) return false;
-
     return true;
 }
 
@@ -271,14 +314,39 @@ void GetDwmBorderPadding(HWND hwnd, int& padL, int& padT, int& padR, int& padB) 
     }
 }
 
+void ApplyCornerStyleToWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    DWORD pref = (g_cfg.enabled && !IsFullscreenWindow(hwnd))
+                     ? static_cast<DWORD>(std::clamp(g_cfg.cornerStyle, 0, 3))
+                     : 0u;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref)))) {
+        if (pref == 0u) g_roundedWindows.erase(hwnd);
+        else g_roundedWindows.insert(hwnd);
+    }
+}
+
+void ApplyCornerStyleAll() {
+    EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
+        if (IsDraggableWindow(hwnd)) ApplyCornerStyleToWindow(hwnd);
+        return TRUE;
+    }, 0);
+}
+
+void ResetAllCorners() {
+    for (HWND h : g_roundedWindows) {
+        if (IsWindow(h)) {
+            DWORD def = 0;
+            DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &def, sizeof(def));
+        }
+    }
+    g_roundedWindows.clear();
+}
+
 void ApplyBorderColor(HWND hwnd, COLORREF color) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color)))) {
-        if (color == DWMWA_COLOR_DEFAULT) {
-            g_borderedWindows.erase(hwnd);
-        } else {
-            g_borderedWindows.insert(hwnd);
-        }
+        if (color == DWMWA_COLOR_DEFAULT) g_borderedWindows.erase(hwnd);
+        else g_borderedWindows.insert(hwnd);
     }
 }
 
@@ -337,12 +405,272 @@ void RestoreFocusFollowsMouse() {
 void CancelAltMenuActivation() {
     INPUT inputs[2]{};
     inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = 0xE8; // Unassigned VK cancels Alt menubar focus cleanly
+    inputs[0].ki.wVk = 0xE8;
     inputs[1].type = INPUT_KEYBOARD;
     inputs[1].ki.wVk = 0xE8;
     inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
     SendInput(2, inputs, sizeof(INPUT));
 }
+
+// ---------- Wobble Overlay Engine ----------
+
+void RenderWobbleFrame() {
+    if (!g_wobble.active || !g_wobble.ovPixels || !g_wobble.overlayHwnd) return;
+
+    const int srcW = g_wobble.srcW;
+    const int srcH = g_wobble.srcH;
+    const int ovW = g_wobble.ovW;
+    const int ovH = g_wobble.ovH;
+
+    std::memset(g_wobble.ovPixels, 0, static_cast<size_t>(ovW) * ovH * sizeof(uint32_t));
+
+    float lagX = std::clamp(g_wobble.tailX - g_wobble.headX, -static_cast<float>(kWobblePad - 12), static_cast<float>(kWobblePad - 12));
+    float lagY = std::clamp(g_wobble.tailY - g_wobble.headY, -55.0f, 55.0f);
+
+    float stretchY = 1.0f + std::clamp(lagY / static_cast<float>(std::max(srcH, 240)), -0.09f, 0.09f);
+    int drawH = std::clamp(static_cast<int>(std::round(srcH * stretchY)), 1, ovH - 2);
+    int startY = std::clamp(kWobblePad + static_cast<int>(std::round(lagY * 0.25f)), 0, ovH - drawH);
+
+    for (int iy = 0; iy < drawH; ++iy) {
+        int srcY = std::clamp(static_cast<int>((static_cast<int64_t>(iy) * srcH) / drawH), 0, srcH - 1);
+        float v = (static_cast<float>(srcY) / static_cast<float>(srcH)) - g_wobble.grabRelY;
+        float bend = lagX * (v * std::fabs(v) * 1.25f + v * 0.35f);
+        int dstX = std::clamp(kWobblePad + static_cast<int>(std::round(bend)), 0, ovW - srcW);
+        std::memcpy(g_wobble.ovPixels + static_cast<size_t>(startY + iy) * ovW + dstX,
+                    g_wobble.srcPixels.data() + static_cast<size_t>(srcY) * srcW,
+                    static_cast<size_t>(srcW) * sizeof(uint32_t));
+    }
+
+    HDC screenDC = GetDC(nullptr);
+    POINT ptSrc{0, 0};
+    POINT ptDst{static_cast<int>(std::round(g_wobble.headX)) - kWobblePad,
+                static_cast<int>(std::round(g_wobble.headY)) - kWobblePad};
+    SIZE sz{ovW, ovH};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_wobble.overlayHwnd, screenDC, &ptDst, &sz, g_wobble.ovDC, &ptSrc, 0, &bf, ULW_ALPHA);
+    ReleaseDC(nullptr, screenDC);
+}
+
+void FinishWobble() {
+    if (!g_wobble.active) return;
+    KillTimer(g_msgWnd, TIMER_WOBBLE);
+
+    HWND target = g_wobble.targetHwnd;
+    if (target && IsWindow(target)) {
+        SetWindowPos(target, nullptr,
+                     static_cast<int>(std::round(g_wobble.headX)),
+                     static_cast<int>(std::round(g_wobble.headY)),
+                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_wobble.origHadLayered) {
+            SetLayeredWindowAttributes(target, 0, 255, LWA_ALPHA);
+        } else {
+            LONG_PTR ex = GetWindowLongPtrW(target, GWL_EXSTYLE);
+            SetWindowLongPtrW(target, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+            RedrawWindow(target, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    }
+
+    if (g_wobble.overlayHwnd) {
+        ShowWindow(g_wobble.overlayHwnd, SW_HIDE);
+        DestroyWindow(g_wobble.overlayHwnd);
+        g_wobble.overlayHwnd = nullptr;
+    }
+    if (g_wobble.ovDC) {
+        if (g_wobble.ovOldBmp) SelectObject(g_wobble.ovDC, g_wobble.ovOldBmp);
+        DeleteDC(g_wobble.ovDC);
+        g_wobble.ovDC = nullptr;
+        g_wobble.ovOldBmp = nullptr;
+    }
+    if (g_wobble.ovBitmap) {
+        DeleteObject(g_wobble.ovBitmap);
+        g_wobble.ovBitmap = nullptr;
+        g_wobble.ovPixels = nullptr;
+    }
+    g_wobble.srcPixels.clear();
+    g_wobble.targetHwnd = nullptr;
+    g_wobble.active = false;
+    g_wobble.settling = false;
+}
+
+bool StartWobble(HWND hwnd, const RECT& wr, POINT grabPt) {
+    FinishWobble();
+    int w = wr.right - wr.left;
+    int h = wr.bottom - wr.top;
+    if (w < 60 || h < 60 || w > 3840 || h > 2400) return false;
+
+    HDC screenDC = GetDC(nullptr);
+    HDC capDC = CreateCompatibleDC(screenDC);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    uint32_t* capBits = nullptr;
+    HBITMAP capBmp = CreateDIBSection(screenDC, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&capBits), nullptr, 0);
+    if (!capBmp || !capBits) {
+        if (capBmp) DeleteObject(capBmp);
+        DeleteDC(capDC);
+        ReleaseDC(nullptr, screenDC);
+        return false;
+    }
+    HGDIOBJ oldCap = SelectObject(capDC, capBmp);
+    BOOL ok = PrintWindow(hwnd, capDC, PW_RENDERFULLCONTENT);
+    if (!ok) ok = PrintWindow(hwnd, capDC, 0);
+
+    bool nonZero = false;
+    if (ok) {
+        size_t total = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < total; i += 37) {
+            if ((capBits[i] & 0x00FFFFFFu) != 0) { nonZero = true; break; }
+        }
+    }
+
+    if (!ok || !nonZero) {
+        SelectObject(capDC, oldCap);
+        DeleteObject(capBmp);
+        DeleteDC(capDC);
+        ReleaseDC(nullptr, screenDC);
+        return false;
+    }
+
+    g_wobble.srcW = w;
+    g_wobble.srcH = h;
+    g_wobble.srcPixels.resize(static_cast<size_t>(w) * h);
+    std::memcpy(g_wobble.srcPixels.data(), capBits, static_cast<size_t>(w) * h * sizeof(uint32_t));
+
+    SelectObject(capDC, oldCap);
+    DeleteObject(capBmp);
+    DeleteDC(capDC);
+
+    // Fix alpha channel + mask DWM invisible shadow margins and optional rounded corners
+    int pL, pT, pR, pB;
+    GetDwmBorderPadding(hwnd, pL, pT, pR, pB);
+    pL = std::clamp(pL, 0, w / 4);
+    pT = std::clamp(pT, 0, h / 4);
+    pR = std::clamp(pR, 0, w / 4);
+    pB = std::clamp(pB, 0, h / 4);
+    int rad = (g_cfg.cornerStyle == 1) ? 0 : (g_cfg.cornerStyle == 3 ? 4 : 8);
+
+    for (int y = 0; y < h; ++y) {
+        uint32_t* row = g_wobble.srcPixels.data() + static_cast<size_t>(y) * w;
+        bool inY = (y >= pT && y < h - pB);
+        for (int x = 0; x < w; ++x) {
+            if (!inY || x < pL || x >= w - pR) {
+                row[x] = 0;
+                continue;
+            }
+            if (rad > 0) {
+                int lx = x - pL;
+                int rx = (w - pR - 1) - x;
+                int ty = y - pT;
+                int by = (h - pB - 1) - y;
+                int cx = std::min(lx, rx);
+                int cy = std::min(ty, by);
+                if (cx < rad && cy < rad) {
+                    int dx = rad - cx;
+                    int dy = rad - cy;
+                    if (dx * dx + dy * dy > rad * rad) {
+                        row[x] = 0;
+                        continue;
+                    }
+                }
+            }
+            row[x] |= 0xFF000000u;
+        }
+    }
+
+    int ovW = w + 2 * kWobblePad;
+    int ovH = h + 2 * kWobblePad;
+    g_wobble.ovW = ovW;
+    g_wobble.ovH = ovH;
+
+    BITMAPINFO ovBi{};
+    ovBi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    ovBi.bmiHeader.biWidth = ovW;
+    ovBi.bmiHeader.biHeight = -ovH;
+    ovBi.bmiHeader.biPlanes = 1;
+    ovBi.bmiHeader.biBitCount = 32;
+    ovBi.bmiHeader.biCompression = BI_RGB;
+
+    g_wobble.ovDC = CreateCompatibleDC(screenDC);
+    g_wobble.ovBitmap = CreateDIBSection(screenDC, &ovBi, DIB_RGB_COLORS,
+                                         reinterpret_cast<void**>(&g_wobble.ovPixels), nullptr, 0);
+    ReleaseDC(nullptr, screenDC);
+
+    if (!g_wobble.ovDC || !g_wobble.ovBitmap || !g_wobble.ovPixels) {
+        FinishWobble();
+        return false;
+    }
+    g_wobble.ovOldBmp = SelectObject(g_wobble.ovDC, g_wobble.ovBitmap);
+
+    g_wobble.overlayHwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"LinWinWobbleOverlay", L"", WS_POPUP,
+        wr.left - kWobblePad, wr.top - kWobblePad, ovW, ovH,
+        nullptr, nullptr, g_hInst, nullptr);
+    if (!g_wobble.overlayHwnd) {
+        FinishWobble();
+        return false;
+    }
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    g_wobble.origHadLayered = (ex & WS_EX_LAYERED) != 0;
+    if (!g_wobble.origHadLayered) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    }
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+
+    g_wobble.targetHwnd = hwnd;
+    g_wobble.headX = static_cast<float>(wr.left);
+    g_wobble.headY = static_cast<float>(wr.top);
+    g_wobble.tailX = g_wobble.headX;
+    g_wobble.tailY = g_wobble.headY;
+    g_wobble.velX = 0.0f;
+    g_wobble.velY = 0.0f;
+    g_wobble.grabRelY = std::clamp(static_cast<float>(grabPt.y - wr.top) / static_cast<float>(h), 0.05f, 0.95f);
+    g_wobble.lastTick = GetTickCount64();
+    g_wobble.active = true;
+    g_wobble.settling = false;
+
+    ShowWindow(g_wobble.overlayHwnd, SW_SHOWNOACTIVATE);
+    RenderWobbleFrame();
+    SetTimer(g_msgWnd, TIMER_WOBBLE, 12, nullptr);
+    return true;
+}
+
+void StepWobblePhysics() {
+    if (!g_wobble.active) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = static_cast<float>(now - g_wobble.lastTick) / 1000.0f;
+    g_wobble.lastTick = now;
+    dt = std::clamp(dt, 0.001f, 0.030f);
+
+    // Underdamped spring: juicy Compiz-like wobble
+    constexpr float kStiff = 270.0f;
+    constexpr float kDamp  = 14.5f;
+
+    float ax = kStiff * (g_wobble.headX - g_wobble.tailX) - kDamp * g_wobble.velX;
+    float ay = kStiff * (g_wobble.headY - g_wobble.tailY) - kDamp * g_wobble.velY;
+    g_wobble.velX += ax * dt;
+    g_wobble.velY += ay * dt;
+    g_wobble.tailX += g_wobble.velX * dt;
+    g_wobble.tailY += g_wobble.velY * dt;
+
+    RenderWobbleFrame();
+
+    if (g_wobble.settling) {
+        float dist = std::fabs(g_wobble.headX - g_wobble.tailX) + std::fabs(g_wobble.headY - g_wobble.tailY);
+        float spd  = std::fabs(g_wobble.velX) + std::fabs(g_wobble.velY);
+        if ((dist < 0.8f && spd < 8.0f) || (now - g_wobble.releaseTick > 650)) {
+            FinishWobble();
+        }
+    }
+}
+
+// ---------- Placement & Tiling ----------
 
 void MoveWindowToCursorMonitor(HWND hwnd) {
     if (!IsTileableWindow(hwnd)) return;
@@ -399,7 +727,6 @@ void TileMonitor(HMONITOR mon) {
 
     if (ctx.wins.empty()) return;
 
-    // Place designated master first if still alive on this monitor
     auto itM = g_masterPerMonitor.find(mon);
     if (itM != g_masterPerMonitor.end()) {
         auto pos = std::find(ctx.wins.begin(), ctx.wins.end(), itM->second);
@@ -477,30 +804,61 @@ COLORREF ParseHexColor(const std::wstring& hex, COLORREF fallback) {
     }
 }
 
-void WriteDefaultConfig(const std::wstring& path) {
-    std::wofstream f(path);
+std::wstring CornerStyleToStr(int s) {
+    switch (s) {
+    case 1: return L"sharp";
+    case 2: return L"round";
+    case 3: return L"round_small";
+    default: return L"default";
+    }
+}
+
+int ParseCornerStyle(const std::wstring& s) {
+    std::wstring l = ToLower(Trim(s));
+    if (l == L"sharp" || l == L"1") return 1;
+    if (l == L"round" || l == L"2") return 2;
+    if (l == L"round_small" || l == L"small" || l == L"3") return 3;
+    return 0;
+}
+
+void SaveConfig() {
+    std::wofstream f(g_cfgPath);
     if (!f) return;
+    wchar_t hexBuf[16]{};
+    swprintf_s(hexBuf, L"#%02X%02X%02X",
+               GetRValue(g_cfg.borderColor),
+               GetGValue(g_cfg.borderColor),
+               GetBValue(g_cfg.borderColor));
+
     f << L"# LinWin - Portable Linux Window Behavior for Windows\n"
-      << L"# Edit and click 'Reload Config' in the tray menu.\n\n"
-      << L"alt_drag=1\n"
-      << L"focus_follows_mouse=1\n"
-      << L"ffm_auto_raise=0\n"
-      << L"ffm_delay_ms=90\n"
-      << L"cursor_monitor_spawn=1\n"
-      << L"auto_tiling=0\n"
-      << L"active_border=1\n"
-      << L"border_color=#89B4FA\n"
-      << L"gap_inner=10\n"
-      << L"gap_outer=10\n"
-      << L"master_ratio=0.55\n"
-      << L"ignore_processes=searchhost.exe,startmenuexperiencehost.exe,shellexperiencehost.exe,lockapp.exe,screenclippinghost.exe,snippingtool.exe,textinputhost.exe,taskmgr.exe,linwin.exe\n";
+      << L"alt_drag=" << (g_cfg.altDrag ? 1 : 0) << L"\n"
+      << L"wobble_drag=" << (g_cfg.wobbleDrag ? 1 : 0) << L"\n"
+      << L"focus_follows_mouse=" << (g_cfg.focusFollowsMouse ? 1 : 0) << L"\n"
+      << L"ffm_auto_raise=" << (g_cfg.ffmAutoRaise ? 1 : 0) << L"\n"
+      << L"ffm_delay_ms=" << g_cfg.ffmDelayMs << L"\n"
+      << L"cursor_monitor_spawn=" << (g_cfg.cursorMonitorSpawn ? 1 : 0) << L"\n"
+      << L"auto_tiling=" << (g_cfg.autoTiling ? 1 : 0) << L"\n"
+      << L"active_border=" << (g_cfg.activeBorder ? 1 : 0) << L"\n"
+      << L"border_color=" << hexBuf << L"\n"
+      << L"corner_style=" << CornerStyleToStr(g_cfg.cornerStyle) << L"\n"
+      << L"gap_inner=" << g_cfg.gapInner << L"\n"
+      << L"gap_outer=" << g_cfg.gapOuter << L"\n"
+      << L"master_ratio=" << g_cfg.masterRatio << L"\n"
+      << L"ignore_processes=";
+    bool first = true;
+    for (const auto& p : g_cfg.ignoreProcesses) {
+        if (!first) f << L",";
+        f << p;
+        first = false;
+    }
+    f << L"\n";
 }
 
 void LoadConfig() {
     g_cfgPath = GetExeDir() + L"\\linwin.ini";
     std::wifstream f(g_cfgPath);
     if (!f) {
-        WriteDefaultConfig(g_cfgPath);
+        SaveConfig();
         return;
     }
     std::wstring line;
@@ -519,6 +877,7 @@ void LoadConfig() {
 
         try {
             if (k == L"alt_drag") g_cfg.altDrag = asBool(v);
+            else if (k == L"wobble_drag") g_cfg.wobbleDrag = asBool(v);
             else if (k == L"focus_follows_mouse") g_cfg.focusFollowsMouse = asBool(v);
             else if (k == L"ffm_auto_raise") g_cfg.ffmAutoRaise = asBool(v);
             else if (k == L"ffm_delay_ms") g_cfg.ffmDelayMs = static_cast<DWORD>(std::clamp(std::stoi(v), 0, 2000));
@@ -526,6 +885,7 @@ void LoadConfig() {
             else if (k == L"auto_tiling") g_cfg.autoTiling = asBool(v);
             else if (k == L"active_border") g_cfg.activeBorder = asBool(v);
             else if (k == L"border_color") g_cfg.borderColor = ParseHexColor(v, g_cfg.borderColor);
+            else if (k == L"corner_style") g_cfg.cornerStyle = ParseCornerStyle(v);
             else if (k == L"gap_inner") g_cfg.gapInner = std::clamp(std::stoi(v), 0, 64);
             else if (k == L"gap_outer") g_cfg.gapOuter = std::clamp(std::stoi(v), 0, 64);
             else if (k == L"master_ratio") g_cfg.masterRatio = std::clamp(std::stod(v), 0.25, 0.75);
@@ -542,38 +902,6 @@ void LoadConfig() {
     }
 }
 
-void SaveConfig() {
-    std::wofstream f(g_cfgPath);
-    if (!f) return;
-    wchar_t hexBuf[16]{};
-    swprintf_s(hexBuf, L"#%02X%02X%02X",
-               GetRValue(g_cfg.borderColor),
-               GetGValue(g_cfg.borderColor),
-               GetBValue(g_cfg.borderColor));
-
-    f << L"# LinWin - Portable Linux Window Behavior for Windows\n"
-      << L"alt_drag=" << (g_cfg.altDrag ? 1 : 0) << L"\n"
-      << L"focus_follows_mouse=" << (g_cfg.focusFollowsMouse ? 1 : 0) << L"\n"
-      << L"ffm_auto_raise=" << (g_cfg.ffmAutoRaise ? 1 : 0) << L"\n"
-      << L"ffm_delay_ms=" << g_cfg.ffmDelayMs << L"\n"
-      << L"cursor_monitor_spawn=" << (g_cfg.cursorMonitorSpawn ? 1 : 0) << L"\n"
-      << L"auto_tiling=" << (g_cfg.autoTiling ? 1 : 0) << L"\n"
-      << L"active_border=" << (g_cfg.activeBorder ? 1 : 0) << L"\n"
-      << L"border_color=" << hexBuf << L"\n"
-      << L"gap_inner=" << g_cfg.gapInner << L"\n"
-      << L"gap_outer=" << g_cfg.gapOuter << L"\n"
-      << L"master_ratio=" << g_cfg.masterRatio << L"\n"
-      << L"ignore_processes=";
-    bool first = true;
-    for (const auto& p : g_cfg.ignoreProcesses) {
-        if (!first) f << L",";
-        f << p;
-        first = false;
-    }
-    f << L"\n";
-}
-
-// Low-level mouse hook: ultra-fast, posts work to g_msgWnd
 LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && g_cfg.enabled && g_cfg.altDrag) {
         const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
@@ -590,7 +918,7 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                        (curMode == static_cast<int>(DragMode::Resize) && wParam == WM_RBUTTONUP)) {
                 g_dragMode.store(0, std::memory_order_relaxed);
                 PostMessageW(g_msgWnd, WM_APP_DRAG_END, 0, 0);
-                return 1; // Swallow button-up to suppress context menu
+                return 1;
             }
         } else {
             bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -609,7 +937,7 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     g_dragCurY.store(ms->pt.y, std::memory_order_relaxed);
                     g_dragMode.store(static_cast<int>(m), std::memory_order_relaxed);
                     PostMessageW(g_msgWnd, WM_APP_DRAG_START, static_cast<WPARAM>(m), 0);
-                    return 1; // Swallow click
+                    return 1;
                 }
             }
         }
@@ -623,10 +951,12 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
         UpdateActiveBorder(hwnd);
+        if (IsDraggableWindow(hwnd)) ApplyCornerStyleToWindow(hwnd);
         return;
     }
 
     if (event == EVENT_OBJECT_SHOW) {
+        if (IsDraggableWindow(hwnd)) ApplyCornerStyleToWindow(hwnd);
         if (g_seenWindows.find(hwnd) == g_seenWindows.end() && IsTileableWindow(hwnd)) {
             g_seenWindows.insert(hwnd);
             g_pendingNewWindows.insert(hwnd);
@@ -640,8 +970,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
         g_pendingNewWindows.erase(hwnd);
         g_floatingWindows.erase(hwnd);
         g_borderedWindows.erase(hwnd);
+        g_roundedWindows.erase(hwnd);
         g_pinnedWindows.erase(hwnd);
         if (g_lastBorderedFg == hwnd) g_lastBorderedFg = nullptr;
+        if (g_wobble.active && g_wobble.targetHwnd == hwnd) FinishWobble();
         if (wasSeen && g_cfg.autoTiling) ScheduleRetile(90);
         return;
     }
@@ -652,6 +984,7 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
 }
 
 void HandleDragStart(DragMode mode) {
+    FinishWobble();
     if (!g_dragHwnd || !IsWindow(g_dragHwnd)) {
         g_dragMode.store(0);
         return;
@@ -677,7 +1010,9 @@ void HandleDragStart(DragMode mode) {
 
     GetWindowRect(g_dragHwnd, &g_dragStartRect);
 
-    if (mode == DragMode::Resize) {
+    if (mode == DragMode::Move && g_cfg.wobbleDrag) {
+        StartWobble(g_dragHwnd, g_dragStartRect, g_dragStartPt);
+    } else if (mode == DragMode::Resize) {
         if (IsZoomed(g_dragHwnd)) {
             ShowWindow(g_dragHwnd, SW_RESTORE);
             GetWindowRect(g_dragHwnd, &g_dragStartRect);
@@ -707,8 +1042,13 @@ void HandleDragMove() {
     if (mode == static_cast<int>(DragMode::Move)) {
         int nx = g_dragStartRect.left + dx;
         int ny = g_dragStartRect.top + dy;
-        SetWindowPos(g_dragHwnd, nullptr, nx, ny, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        if (g_wobble.active) {
+            g_wobble.headX = static_cast<float>(nx);
+            g_wobble.headY = static_cast<float>(ny);
+        } else {
+            SetWindowPos(g_dragHwnd, nullptr, nx, ny, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
     } else if (mode == static_cast<int>(DragMode::Resize)) {
         int l = g_dragStartRect.left;
         int t = g_dragStartRect.top;
@@ -742,9 +1082,7 @@ void RegisterHotkeys(HWND hwnd) {
 }
 
 void UnregisterHotkeys(HWND hwnd) {
-    for (int id = HK_CLOSE; id <= HK_RETILE; ++id) {
-        UnregisterHotKey(hwnd, id);
-    }
+    for (int id = HK_CLOSE; id <= HK_RETILE; ++id) UnregisterHotKey(hwnd, id);
 }
 
 void HandleHotkey(int id) {
@@ -778,9 +1116,7 @@ void HandleHotkey(int id) {
         }
         break;
     case HK_TOGGLE_MAX:
-        if (IsDraggableWindow(fg)) {
-            ShowWindow(fg, IsZoomed(fg) ? SW_RESTORE : SW_MAXIMIZE);
-        }
+        if (IsDraggableWindow(fg)) ShowWindow(fg, IsZoomed(fg) ? SW_RESTORE : SW_MAXIMIZE);
         break;
     case HK_MAKE_MASTER:
         if (g_cfg.autoTiling && IsTileableWindow(fg)) {
@@ -826,33 +1162,26 @@ HICON CreateTrayIcon() {
     ReleaseDC(nullptr, hdc);
     if (!hColor || !pixels) return LoadIconW(nullptr, IDI_APPLICATION);
 
-    const uint32_t bg     = 0xFF1E1E2E; // Catppuccin Base
-    const uint32_t accent = 0xFF89B4FA; // Catppuccin Blue (BGRA: 0xAARRGGBB in little-endian DIB)
-    const uint32_t pane2  = 0xFFA6E3A1; // Catppuccin Green
+    const uint32_t bg     = 0xFF1E1E2E;
+    const uint32_t accent = 0xFF89B4FA;
+    const uint32_t pane2  = 0xFFA6E3A1;
 
     auto put = [&](int x, int y, uint32_t c) {
         if (x >= 0 && x < S && y >= 0 && y < S) pixels[y * S + x] = c;
     };
 
-    for (int y = 0; y < S; ++y) {
+    for (int y = 0; y < S; ++y)
         for (int x = 0; x < S; ++x) {
             bool corner = (x < 3 && y < 3) || (x >= S - 3 && y < 3) ||
                           (x < 3 && y >= S - 3) || (x >= S - 3 && y >= S - 3);
             put(x, y, corner ? 0x00000000 : bg);
         }
-    }
-    // Left master pane
     for (int y = 5; y < 27; ++y)
-        for (int x = 5; x < 16; ++x)
-            put(x, y, accent);
-    // Top-right stack pane
+        for (int x = 5; x < 16; ++x) put(x, y, accent);
     for (int y = 5; y < 15; ++y)
-        for (int x = 18; x < 27; ++x)
-            put(x, y, pane2);
-    // Bottom-right stack pane
+        for (int x = 18; x < 27; ++x) put(x, y, pane2);
     for (int y = 17; y < 27; ++y)
-        for (int x = 18; x < 27; ++x)
-            put(x, y, accent);
+        for (int x = 18; x < 27; ++x) put(x, y, accent);
 
     HBITMAP hMask = CreateBitmap(S, S, 1, 1, nullptr);
     ICONINFO ii{};
@@ -869,18 +1198,27 @@ void ShowTrayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    auto addToggle = [&](UINT id, const wchar_t* text, bool checked) {
-        AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, text);
+    auto addToggle = [&](HMENU m, UINT id, const wchar_t* text, bool checked) {
+        AppendMenuW(m, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, text);
     };
 
-    addToggle(IDM_PAUSE, L"Active (Enabled)", g_cfg.enabled);
+    addToggle(menu, IDM_PAUSE, L"Active (Enabled)", g_cfg.enabled);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    addToggle(IDM_TILING,     L"Auto-Tiling: Master-Stack (Alt+Shift+T)", g_cfg.autoTiling);
-    addToggle(IDM_FFM,        L"Focus Follows Mouse (Sloppy Focus)", g_cfg.focusFollowsMouse);
-    addToggle(IDM_FFM_RAISE,  L"  Auto-Raise on Hover", g_cfg.ffmAutoRaise);
-    addToggle(IDM_ALT_DRAG,   L"Alt + Drag Move / Resize / Lower", g_cfg.altDrag);
-    addToggle(IDM_CURSOR_MON, L"Open New Windows on Cursor Monitor", g_cfg.cursorMonitorSpawn);
-    addToggle(IDM_BORDER,     L"Active Window Accent Border (Win11)", g_cfg.activeBorder);
+    addToggle(menu, IDM_TILING,     L"Auto-Tiling: Master-Stack (Alt+Shift+T)", g_cfg.autoTiling);
+    addToggle(menu, IDM_FFM,        L"Focus Follows Mouse (Sloppy Focus)", g_cfg.focusFollowsMouse);
+    addToggle(menu, IDM_FFM_RAISE,  L"  Auto-Raise on Hover", g_cfg.ffmAutoRaise);
+    addToggle(menu, IDM_ALT_DRAG,   L"Alt + Drag Move / Resize / Lower", g_cfg.altDrag);
+    addToggle(menu, IDM_WOBBLE,     L"  Wobble (Jelly) Effect on Alt+Drag", g_cfg.wobbleDrag);
+    addToggle(menu, IDM_CURSOR_MON, L"Open New Windows on Cursor Monitor", g_cfg.cursorMonitorSpawn);
+    addToggle(menu, IDM_BORDER,     L"Active Window Accent Border (Win11)", g_cfg.activeBorder);
+
+    HMENU cornerMenu = CreatePopupMenu();
+    addToggle(cornerMenu, IDM_CORNER_ROUND,   L"Round (Linux / Win11)", g_cfg.cornerStyle == 2);
+    addToggle(cornerMenu, IDM_CORNER_SMALL,   L"Round Small",           g_cfg.cornerStyle == 3);
+    addToggle(cornerMenu, IDM_CORNER_SHARP,   L"Sharp (i3 / Hyprland)", g_cfg.cornerStyle == 1);
+    addToggle(cornerMenu, IDM_CORNER_DEFAULT, L"System Default",        g_cfg.cornerStyle == 0);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cornerMenu), L"Window Corners (Win11)");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_RETILE_NOW, L"Retile Now (Alt+Shift+R)");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_CFG,   L"Edit linwin.ini");
@@ -918,6 +1256,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_DRAG_END:
         g_dragHwnd = nullptr;
+        if (g_wobble.active) {
+            g_wobble.settling = true;
+            g_wobble.releaseTick = GetTickCount64();
+        }
         return 0;
 
     case WM_APP_LOWER_WIN: {
@@ -934,7 +1276,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == TIMER_RETILE) {
+        if (wp == TIMER_WOBBLE) {
+            StepWobblePhysics();
+        } else if (wp == TIMER_RETILE) {
             KillTimer(hwnd, TIMER_RETILE);
             TileAllMonitors();
         } else if (wp == TIMER_NEWWIN) {
@@ -944,6 +1288,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool needTile = false;
             for (HWND w : batch) {
                 if (!IsTileableWindow(w)) continue;
+                ApplyCornerStyleToWindow(w);
                 if (g_cfg.cursorMonitorSpawn) MoveWindowToCursorMonitor(w);
                 if (g_cfg.autoTiling) needTile = true;
             }
@@ -956,6 +1301,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_PAUSE:
             g_cfg.enabled = !g_cfg.enabled;
             ApplyFocusFollowsMouse();
+            ApplyCornerStyleAll();
             UpdateActiveBorder(GetForegroundWindow());
             break;
         case IDM_TILING:
@@ -977,6 +1323,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_cfg.altDrag = !g_cfg.altDrag;
             SaveConfig();
             break;
+        case IDM_WOBBLE:
+            g_cfg.wobbleDrag = !g_cfg.wobbleDrag;
+            SaveConfig();
+            break;
         case IDM_CURSOR_MON:
             g_cfg.cursorMonitorSpawn = !g_cfg.cursorMonitorSpawn;
             SaveConfig();
@@ -986,6 +1336,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SaveConfig();
             UpdateActiveBorder(GetForegroundWindow());
             break;
+        case IDM_CORNER_DEFAULT:
+            g_cfg.cornerStyle = 0; SaveConfig(); ApplyCornerStyleAll(); break;
+        case IDM_CORNER_SHARP:
+            g_cfg.cornerStyle = 1; SaveConfig(); ApplyCornerStyleAll(); break;
+        case IDM_CORNER_ROUND:
+            g_cfg.cornerStyle = 2; SaveConfig(); ApplyCornerStyleAll(); break;
+        case IDM_CORNER_SMALL:
+            g_cfg.cornerStyle = 3; SaveConfig(); ApplyCornerStyleAll(); break;
         case IDM_RETILE_NOW:
             TileAllMonitors();
             break;
@@ -995,6 +1353,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_RELOAD_CFG:
             LoadConfig();
             ApplyFocusFollowsMouse();
+            ApplyCornerStyleAll();
             UpdateActiveBorder(GetForegroundWindow());
             if (g_cfg.autoTiling) TileAllMonitors();
             break;
@@ -1013,6 +1372,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void SeedExistingWindows() {
     EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
+        if (IsDraggableWindow(hwnd)) ApplyCornerStyleToWindow(hwnd);
         if (IsTileableWindow(hwnd)) g_seenWindows.insert(hwnd);
         return TRUE;
     }, 0);
@@ -1021,13 +1381,13 @@ void SeedExistingWindows() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    g_hInst = hInst;
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\LinWin_Portable_Instance");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (mutex) CloseHandle(mutex);
         return 0;
     }
 
-    // Per-monitor DPI awareness v2 (safe dynamic lookup)
     if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
         using SetDpiFn = BOOL(WINAPI*)(HANDLE);
         if (auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
@@ -1042,6 +1402,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.hInstance = hInst;
     wc.lpszClassName = L"LinWinHiddenWindow";
     RegisterClassW(&wc);
+
+    WNDCLASSW owc{};
+    owc.lpfnWndProc = DefWindowProcW;
+    owc.hInstance = hInst;
+    owc.lpszClassName = L"LinWinWobbleOverlay";
+    RegisterClassW(&owc);
 
     g_msgWnd = CreateWindowExW(0, wc.lpszClassName, L"LinWin", 0,
                                0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
@@ -1079,7 +1445,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    // Clean teardown: restore everything
+    FinishWobble();
     if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
     if (g_evShow)    UnhookWinEvent(g_evShow);
     if (g_evDestroy) UnhookWinEvent(g_evDestroy);
@@ -1088,6 +1454,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     UnregisterHotkeys(g_msgWnd);
     RestoreFocusFollowsMouse();
     ResetAllBorders();
+    ResetAllCorners();
 
     for (HWND h : g_pinnedWindows) {
         if (IsWindow(h)) {
