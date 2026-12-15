@@ -68,7 +68,7 @@ constexpr UINT_PTR TIMER_RETILE   = 1;
 constexpr UINT_PTR TIMER_NEWWIN   = 2;
 constexpr UINT_PTR TIMER_WOBBLE   = 3;
 
-constexpr int kWobblePad = 110;
+constexpr int kWobblePad = 200;
 
 enum MenuId : UINT {
     IDM_PAUSE = 1001,
@@ -103,7 +103,6 @@ enum HotkeyId : int {
 
 enum class DragMode : int { None = 0, Move = 1, Resize = 2 };
 
-// Matches DWM_WINDOW_CORNER_PREFERENCE: 0=Default, 1=DoNotRound(Sharp), 2=Round, 3=RoundSmall
 struct Config {
     bool enabled = true;
     bool altDrag = true;
@@ -129,6 +128,7 @@ struct Config {
 struct WobbleState {
     bool active = false;
     bool settling = false;
+    bool fromNativeDrag = false;
     HWND targetHwnd = nullptr;
     HWND overlayHwnd = nullptr;
     bool origHadLayered = false;
@@ -148,7 +148,7 @@ struct WobbleState {
     float tailY = 0.0f;
     float velX = 0.0f;
     float velY = 0.0f;
-    float grabRelY = 0.25f;
+    float grabRelY = 0.15f;
     ULONGLONG lastTick = 0;
     ULONGLONG releaseTick = 0;
 };
@@ -164,6 +164,8 @@ HWINEVENTHOOK g_evShow = nullptr;
 HWINEVENTHOOK g_evDestroy = nullptr;
 HWINEVENTHOOK g_evFg = nullptr;
 HWINEVENTHOOK g_evMin = nullptr;
+HWINEVENTHOOK g_evMoveSize = nullptr;
+HWINEVENTHOOK g_evLocChange = nullptr;
 
 BOOL g_origFfmTracking = FALSE;
 BOOL g_origFfmZOrder = FALSE;
@@ -180,11 +182,19 @@ RECT g_dragStartRect{};
 int g_resizeEdgeX = 0;
 int g_resizeEdgeY = 0;
 
+// Native title-bar / border drag tracking
+HWND g_nativeHwnd = nullptr;
+RECT g_nativeStartRect{};
+bool g_nativeResized = false;
+bool g_isTilingNow = false;
+ULONGLONG g_lastLiveTileTick = 0;
+
 std::set<HWND> g_seenWindows;
 std::set<HWND> g_pendingNewWindows;
 std::set<HWND> g_floatingWindows;
 std::set<HWND> g_borderedWindows;
 std::set<HWND> g_roundedWindows;
+std::set<HWND> g_rgnWindows;
 std::set<HWND> g_pinnedWindows;
 std::map<HMONITOR, HWND> g_masterPerMonitor;
 HWND g_lastBorderedFg = nullptr;
@@ -319,9 +329,44 @@ void ApplyCornerStyleToWindow(HWND hwnd) {
     DWORD pref = (g_cfg.enabled && !IsFullscreenWindow(hwnd))
                      ? static_cast<DWORD>(std::clamp(g_cfg.cornerStyle, 0, 3))
                      : 0u;
-    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref)))) {
+
+    // 1) Try native Windows 11 DWM rounded corners
+    HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+    if (SUCCEEDED(hr)) {
         if (pref == 0u) g_roundedWindows.erase(hwnd);
         else g_roundedWindows.insert(hwnd);
+        return;
+    }
+
+    // 2) Fallback for Windows 10 via SetWindowRgn
+    if (!g_cfg.enabled || pref == 0u || pref == 1u || IsZoomed(hwnd) || IsFullscreenWindow(hwnd)) {
+        if (g_rgnWindows.erase(hwnd) > 0) {
+            SetWindowRgn(hwnd, nullptr, TRUE);
+        }
+        return;
+    }
+
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return;
+    int w = wr.right - wr.left;
+    int h = wr.bottom - wr.top;
+    if (w < 80 || h < 60) return;
+
+    int pL, pT, pR, pB;
+    GetDwmBorderPadding(hwnd, pL, pT, pR, pB);
+    pL = std::clamp(pL, 0, w / 4);
+    pT = std::clamp(pT, 0, h / 4);
+    pR = std::clamp(pR, 0, w / 4);
+    pB = std::clamp(pB, 0, h / 4);
+
+    int dia = (pref == 3u) ? 14 : 24; // 7px or 12px corner radius
+    HRGN rgn = CreateRoundRectRgn(pL, pT, w - pR + 1, h - pB + 1, dia, dia);
+    if (rgn) {
+        if (SetWindowRgn(hwnd, rgn, TRUE) != 0) {
+            g_rgnWindows.insert(hwnd);
+        } else {
+            DeleteObject(rgn);
+        }
     }
 }
 
@@ -340,6 +385,10 @@ void ResetAllCorners() {
         }
     }
     g_roundedWindows.clear();
+    for (HWND h : g_rgnWindows) {
+        if (IsWindow(h)) SetWindowRgn(h, nullptr, TRUE);
+    }
+    g_rgnWindows.clear();
 }
 
 void ApplyBorderColor(HWND hwnd, COLORREF color) {
@@ -424,17 +473,21 @@ void RenderWobbleFrame() {
 
     std::memset(g_wobble.ovPixels, 0, static_cast<size_t>(ovW) * ovH * sizeof(uint32_t));
 
-    float lagX = std::clamp(g_wobble.tailX - g_wobble.headX, -static_cast<float>(kWobblePad - 12), static_cast<float>(kWobblePad - 12));
-    float lagY = std::clamp(g_wobble.tailY - g_wobble.headY, -55.0f, 55.0f);
+    // Soft-saturated spring lag via tanh: never hits a hard wall -> never flattens bottom!
+    float rawLagX = g_wobble.tailX - g_wobble.headX;
+    float rawLagY = g_wobble.tailY - g_wobble.headY;
+    float lagX = std::tanh(rawLagX / 150.0f) * static_cast<float>(kWobblePad - 24);
+    float lagY = std::tanh(rawLagY / 110.0f) * 55.0f;
 
-    float stretchY = 1.0f + std::clamp(lagY / static_cast<float>(std::max(srcH, 240)), -0.09f, 0.09f);
+    float stretchY = 1.0f + std::clamp(lagY / static_cast<float>(std::max(srcH, 240)), -0.08f, 0.08f);
     int drawH = std::clamp(static_cast<int>(std::round(srcH * stretchY)), 1, ovH - 2);
     int startY = std::clamp(kWobblePad + static_cast<int>(std::round(lagY * 0.25f)), 0, ovH - drawH);
 
     for (int iy = 0; iy < drawH; ++iy) {
         int srcY = std::clamp(static_cast<int>((static_cast<int64_t>(iy) * srcH) / drawH), 0, srcH - 1);
         float v = (static_cast<float>(srcY) / static_cast<float>(srcH)) - g_wobble.grabRelY;
-        float bend = lagX * (v * std::fabs(v) * 1.25f + v * 0.35f);
+        // Max |v| <= 1.0, max coefficient = 0.70 + 0.30 = 1.00 -> guaranteed within kWobblePad
+        float bend = lagX * (v * std::fabs(v) * 0.70f + v * 0.30f);
         int dstX = std::clamp(kWobblePad + static_cast<int>(std::round(bend)), 0, ovW - srcW);
         std::memcpy(g_wobble.ovPixels + static_cast<size_t>(startY + iy) * ovW + dstX,
                     g_wobble.srcPixels.data() + static_cast<size_t>(srcY) * srcW,
@@ -457,10 +510,12 @@ void FinishWobble() {
 
     HWND target = g_wobble.targetHwnd;
     if (target && IsWindow(target)) {
-        SetWindowPos(target, nullptr,
-                     static_cast<int>(std::round(g_wobble.headX)),
-                     static_cast<int>(std::round(g_wobble.headY)),
-                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!g_wobble.fromNativeDrag) {
+            SetWindowPos(target, nullptr,
+                         static_cast<int>(std::round(g_wobble.headX)),
+                         static_cast<int>(std::round(g_wobble.headY)),
+                         0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if (g_wobble.origHadLayered) {
             SetLayeredWindowAttributes(target, 0, 255, LWA_ALPHA);
         } else {
@@ -490,10 +545,13 @@ void FinishWobble() {
     g_wobble.targetHwnd = nullptr;
     g_wobble.active = false;
     g_wobble.settling = false;
+    g_wobble.fromNativeDrag = false;
 }
 
-bool StartWobble(HWND hwnd, const RECT& wr, POINT grabPt) {
+bool StartWobble(HWND hwnd, const RECT& wr, POINT grabPt, bool fromNative) {
     FinishWobble();
+    if (!g_cfg.wobbleDrag || IsZoomed(hwnd) || IsFullscreenWindow(hwnd)) return false;
+
     int w = wr.right - wr.left;
     int h = wr.bottom - wr.top;
     if (w < 60 || h < 60 || w > 3840 || h > 2400) return false;
@@ -545,14 +603,13 @@ bool StartWobble(HWND hwnd, const RECT& wr, POINT grabPt) {
     DeleteObject(capBmp);
     DeleteDC(capDC);
 
-    // Fix alpha channel + mask DWM invisible shadow margins and optional rounded corners
     int pL, pT, pR, pB;
     GetDwmBorderPadding(hwnd, pL, pT, pR, pB);
     pL = std::clamp(pL, 0, w / 4);
     pT = std::clamp(pT, 0, h / 4);
     pR = std::clamp(pR, 0, w / 4);
     pB = std::clamp(pB, 0, h / 4);
-    int rad = (g_cfg.cornerStyle == 1) ? 0 : (g_cfg.cornerStyle == 3 ? 4 : 8);
+    int rad = (g_cfg.cornerStyle == 1) ? 0 : (g_cfg.cornerStyle == 3 ? 6 : (g_cfg.cornerStyle == 2 ? 11 : 0));
 
     for (int y = 0; y < h; ++y) {
         uint32_t* row = g_wobble.srcPixels.data() + static_cast<size_t>(y) * w;
@@ -624,6 +681,7 @@ bool StartWobble(HWND hwnd, const RECT& wr, POINT grabPt) {
     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 
     g_wobble.targetHwnd = hwnd;
+    g_wobble.fromNativeDrag = fromNative;
     g_wobble.headX = static_cast<float>(wr.left);
     g_wobble.headY = static_cast<float>(wr.top);
     g_wobble.tailX = g_wobble.headX;
@@ -648,9 +706,8 @@ void StepWobblePhysics() {
     g_wobble.lastTick = now;
     dt = std::clamp(dt, 0.001f, 0.030f);
 
-    // Underdamped spring: juicy Compiz-like wobble
-    constexpr float kStiff = 270.0f;
-    constexpr float kDamp  = 14.5f;
+    constexpr float kStiff = 260.0f;
+    constexpr float kDamp  = 14.0f;
 
     float ax = kStiff * (g_wobble.headX - g_wobble.tailX) - kDamp * g_wobble.velX;
     float ay = kStiff * (g_wobble.headY - g_wobble.tailY) - kDamp * g_wobble.velY;
@@ -670,7 +727,7 @@ void StepWobblePhysics() {
     }
 }
 
-// ---------- Placement & Tiling ----------
+// ---------- Placement & Live Auto-Tiling ----------
 
 void MoveWindowToCursorMonitor(HWND hwnd) {
     if (!IsTileableWindow(hwnd)) return;
@@ -704,12 +761,7 @@ void MoveWindowToCursorMonitor(HWND hwnd) {
     if (wasZoomed) ShowWindow(hwnd, SW_MAXIMIZE);
 }
 
-void TileMonitor(HMONITOR mon) {
-    if (!g_cfg.enabled || !g_cfg.autoTiling || !mon) return;
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return;
-
+std::vector<HWND> CollectTiledWindows(HMONITOR mon) {
     struct CollectCtx {
         HMONITOR mon;
         std::vector<HWND> wins;
@@ -725,19 +777,30 @@ void TileMonitor(HMONITOR mon) {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
 
-    if (ctx.wins.empty()) return;
-
-    auto itM = g_masterPerMonitor.find(mon);
-    if (itM != g_masterPerMonitor.end()) {
-        auto pos = std::find(ctx.wins.begin(), ctx.wins.end(), itM->second);
-        if (pos != ctx.wins.end() && pos != ctx.wins.begin()) {
-            std::rotate(ctx.wins.begin(), pos, pos + 1);
-        } else if (pos == ctx.wins.end()) {
+    if (!ctx.wins.empty()) {
+        auto itM = g_masterPerMonitor.find(mon);
+        if (itM != g_masterPerMonitor.end()) {
+            auto pos = std::find(ctx.wins.begin(), ctx.wins.end(), itM->second);
+            if (pos != ctx.wins.end() && pos != ctx.wins.begin()) {
+                std::rotate(ctx.wins.begin(), pos, pos + 1);
+            } else if (pos == ctx.wins.end()) {
+                g_masterPerMonitor[mon] = ctx.wins[0];
+            }
+        } else {
             g_masterPerMonitor[mon] = ctx.wins[0];
         }
-    } else {
-        g_masterPerMonitor[mon] = ctx.wins[0];
     }
+    return ctx.wins;
+}
+
+void TileMonitor(HMONITOR mon, HWND skipHwnd = nullptr) {
+    if (!g_cfg.enabled || !g_cfg.autoTiling || !mon) return;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    std::vector<HWND> wins = CollectTiledWindows(mon);
+    if (wins.empty()) return;
 
     int outer = g_cfg.gapOuter;
     int inner = g_cfg.gapInner;
@@ -747,17 +810,21 @@ void TileMonitor(HMONITOR mon) {
     int wh = (mi.rcWork.bottom - mi.rcWork.top) - 2 * outer;
     if (ww < 200 || wh < 200) return;
 
-    auto placeWin = [](HWND hwnd, int x, int y, int w, int h) {
+    g_isTilingNow = true;
+    auto placeWin = [&](HWND hwnd, int x, int y, int w, int h) {
+        if (hwnd == skipHwnd) return;
         if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         int pL, pT, pR, pB;
         GetDwmBorderPadding(hwnd, pL, pT, pR, pB);
         SetWindowPos(hwnd, nullptr, x - pL, y - pT, w + pL + pR, h + pT + pB,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        ApplyCornerStyleToWindow(hwnd);
     };
 
-    size_t n = ctx.wins.size();
+    size_t n = wins.size();
     if (n == 1) {
-        placeWin(ctx.wins[0], wx, wy, ww, wh);
+        placeWin(wins[0], wx, wy, ww, wh);
+        g_isTilingNow = false;
         return;
     }
 
@@ -765,7 +832,7 @@ void TileMonitor(HMONITOR mon) {
     int stackX = wx + masterW + inner;
     int stackW = ww - masterW - inner;
 
-    placeWin(ctx.wins[0], wx, wy, masterW, wh);
+    placeWin(wins[0], wx, wy, masterW, wh);
 
     size_t stackCount = n - 1;
     int totalInner = inner * static_cast<int>(stackCount - 1);
@@ -773,8 +840,54 @@ void TileMonitor(HMONITOR mon) {
     int curY = wy;
     for (size_t i = 1; i < n; ++i) {
         int h = (i == n - 1) ? (wy + wh - curY) : itemH;
-        placeWin(ctx.wins[i], stackX, curY, stackW, h);
+        placeWin(wins[i], stackX, curY, stackW, h);
         curY += h + inner;
+    }
+    g_isTilingNow = false;
+}
+
+// Updates masterRatio in real time when user resizes a tiled window
+void LiveRetileFromResizedWindow(HWND resizedHwnd) {
+    if (!g_cfg.enabled || !g_cfg.autoTiling || g_isTilingNow) return;
+    if (!IsTileableWindow(resizedHwnd) || g_floatingWindows.count(resizedHwnd)) return;
+
+    ULONGLONG now = GetTickCount64();
+    if (now - g_lastLiveTileTick < 16) return;
+    g_lastLiveTileTick = now;
+
+    HMONITOR mon = MonitorFromWindow(resizedHwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    std::vector<HWND> wins = CollectTiledWindows(mon);
+    if (wins.size() < 2) return;
+
+    int outer = g_cfg.gapOuter;
+    int inner = g_cfg.gapInner;
+    int wx = mi.rcWork.left + outer;
+    int ww = (mi.rcWork.right - mi.rcWork.left) - 2 * outer;
+    if (ww - inner < 200) return;
+
+    RECT wr{};
+    if (!GetWindowRect(resizedHwnd, &wr)) return;
+    int pL, pT, pR, pB;
+    GetDwmBorderPadding(resizedHwnd, pL, pT, pR, pB);
+    int visL = wr.left + pL;
+    int visR = wr.right - pR;
+
+    double newRatio = g_cfg.masterRatio;
+    if (wins[0] == resizedHwnd) {
+        int newMasterW = visR - visL;
+        newRatio = static_cast<double>(newMasterW) / static_cast<double>(ww - inner);
+    } else {
+        int newMasterW = visL - wx - inner;
+        newRatio = static_cast<double>(newMasterW) / static_cast<double>(ww - inner);
+    }
+    newRatio = std::clamp(newRatio, 0.20, 0.80);
+    if (std::fabs(newRatio - g_cfg.masterRatio) > 0.002) {
+        g_cfg.masterRatio = newRatio;
+        TileMonitor(mon, resizedHwnd);
     }
 }
 
@@ -888,7 +1001,7 @@ void LoadConfig() {
             else if (k == L"corner_style") g_cfg.cornerStyle = ParseCornerStyle(v);
             else if (k == L"gap_inner") g_cfg.gapInner = std::clamp(std::stoi(v), 0, 64);
             else if (k == L"gap_outer") g_cfg.gapOuter = std::clamp(std::stoi(v), 0, 64);
-            else if (k == L"master_ratio") g_cfg.masterRatio = std::clamp(std::stod(v), 0.25, 0.75);
+            else if (k == L"master_ratio") g_cfg.masterRatio = std::clamp(std::stod(v), 0.20, 0.80);
             else if (k == L"ignore_processes") {
                 g_cfg.ignoreProcesses.clear();
                 std::wstringstream ss(v);
@@ -955,6 +1068,71 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
         return;
     }
 
+    if (event == EVENT_SYSTEM_MOVESIZESTART) {
+        if (g_dragMode.load(std::memory_order_relaxed) == 0 && IsDraggableWindow(hwnd)) {
+            g_nativeHwnd = hwnd;
+            g_nativeResized = false;
+            GetWindowRect(hwnd, &g_nativeStartRect);
+        }
+        return;
+    }
+
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (g_isTilingNow) return;
+        if (hwnd == g_nativeHwnd && g_dragMode.load(std::memory_order_relaxed) == 0) {
+            RECT wr{};
+            if (!GetWindowRect(hwnd, &wr)) return;
+            int oldW = g_nativeStartRect.right - g_nativeStartRect.left;
+            int oldH = g_nativeStartRect.bottom - g_nativeStartRect.top;
+            int newW = wr.right - wr.left;
+            int newH = wr.bottom - wr.top;
+
+            if (newW != oldW || newH != oldH) {
+                g_nativeResized = true;
+                if (g_wobble.active && g_wobble.targetHwnd == hwnd) FinishWobble();
+                ApplyCornerStyleToWindow(hwnd);
+                LiveRetileFromResizedWindow(hwnd);
+            } else if (wr.left != g_nativeStartRect.left || wr.top != g_nativeStartRect.top) {
+                if (g_cfg.wobbleDrag) {
+                    if (!g_wobble.active) {
+                        POINT pt{};
+                        GetCursorPos(&pt);
+                        StartWobble(hwnd, g_nativeStartRect, pt, true);
+                    }
+                    if (g_wobble.active && g_wobble.targetHwnd == hwnd) {
+                        g_wobble.headX = static_cast<float>(wr.left);
+                        g_wobble.headY = static_cast<float>(wr.top);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_MOVESIZEEND) {
+        if (hwnd == g_nativeHwnd) {
+            bool wasResized = g_nativeResized;
+            g_nativeHwnd = nullptr;
+            g_nativeResized = false;
+
+            if (g_wobble.active && g_wobble.targetHwnd == hwnd) {
+                RECT wr{};
+                if (GetWindowRect(hwnd, &wr)) {
+                    g_wobble.headX = static_cast<float>(wr.left);
+                    g_wobble.headY = static_cast<float>(wr.top);
+                }
+                g_wobble.settling = true;
+                g_wobble.releaseTick = GetTickCount64();
+            }
+            ApplyCornerStyleToWindow(hwnd);
+            if (wasResized && g_cfg.autoTiling) {
+                SaveConfig();
+                TileMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            }
+        }
+        return;
+    }
+
     if (event == EVENT_OBJECT_SHOW) {
         if (IsDraggableWindow(hwnd)) ApplyCornerStyleToWindow(hwnd);
         if (g_seenWindows.find(hwnd) == g_seenWindows.end() && IsTileableWindow(hwnd)) {
@@ -971,8 +1149,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
         g_floatingWindows.erase(hwnd);
         g_borderedWindows.erase(hwnd);
         g_roundedWindows.erase(hwnd);
+        g_rgnWindows.erase(hwnd);
         g_pinnedWindows.erase(hwnd);
         if (g_lastBorderedFg == hwnd) g_lastBorderedFg = nullptr;
+        if (g_nativeHwnd == hwnd) g_nativeHwnd = nullptr;
         if (g_wobble.active && g_wobble.targetHwnd == hwnd) FinishWobble();
         if (wasSeen && g_cfg.autoTiling) ScheduleRetile(90);
         return;
@@ -1011,7 +1191,7 @@ void HandleDragStart(DragMode mode) {
     GetWindowRect(g_dragHwnd, &g_dragStartRect);
 
     if (mode == DragMode::Move && g_cfg.wobbleDrag) {
-        StartWobble(g_dragHwnd, g_dragStartRect, g_dragStartPt);
+        StartWobble(g_dragHwnd, g_dragStartRect, g_dragStartPt, false);
     } else if (mode == DragMode::Resize) {
         if (IsZoomed(g_dragHwnd)) {
             ShowWindow(g_dragHwnd, SW_RESTORE);
@@ -1065,6 +1245,8 @@ void HandleDragMove() {
 
         SetWindowPos(g_dragHwnd, nullptr, l, t, r - l, b - t,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        ApplyCornerStyleToWindow(g_dragHwnd);
+        LiveRetileFromResizedWindow(g_dragHwnd);
     }
 }
 
@@ -1116,7 +1298,10 @@ void HandleHotkey(int id) {
         }
         break;
     case HK_TOGGLE_MAX:
-        if (IsDraggableWindow(fg)) ShowWindow(fg, IsZoomed(fg) ? SW_RESTORE : SW_MAXIMIZE);
+        if (IsDraggableWindow(fg)) {
+            ShowWindow(fg, IsZoomed(fg) ? SW_RESTORE : SW_MAXIMIZE);
+            ApplyCornerStyleToWindow(fg);
+        }
         break;
     case HK_MAKE_MASTER:
         if (g_cfg.autoTiling && IsTileableWindow(fg)) {
@@ -1128,14 +1313,14 @@ void HandleHotkey(int id) {
         break;
     case HK_RATIO_DEC:
         if (g_cfg.autoTiling) {
-            g_cfg.masterRatio = std::max(0.25, g_cfg.masterRatio - 0.05);
+            g_cfg.masterRatio = std::max(0.20, g_cfg.masterRatio - 0.05);
             SaveConfig();
             TileAllMonitors();
         }
         break;
     case HK_RATIO_INC:
         if (g_cfg.autoTiling) {
-            g_cfg.masterRatio = std::min(0.75, g_cfg.masterRatio + 0.05);
+            g_cfg.masterRatio = std::min(0.80, g_cfg.masterRatio + 0.05);
             SaveConfig();
             TileAllMonitors();
         }
@@ -1208,16 +1393,16 @@ void ShowTrayMenu(HWND hwnd) {
     addToggle(menu, IDM_FFM,        L"Focus Follows Mouse (Sloppy Focus)", g_cfg.focusFollowsMouse);
     addToggle(menu, IDM_FFM_RAISE,  L"  Auto-Raise on Hover", g_cfg.ffmAutoRaise);
     addToggle(menu, IDM_ALT_DRAG,   L"Alt + Drag Move / Resize / Lower", g_cfg.altDrag);
-    addToggle(menu, IDM_WOBBLE,     L"  Wobble (Jelly) Effect on Alt+Drag", g_cfg.wobbleDrag);
+    addToggle(menu, IDM_WOBBLE,     L"Wobble (Jelly) Effect on Window Drag", g_cfg.wobbleDrag);
     addToggle(menu, IDM_CURSOR_MON, L"Open New Windows on Cursor Monitor", g_cfg.cursorMonitorSpawn);
     addToggle(menu, IDM_BORDER,     L"Active Window Accent Border (Win11)", g_cfg.activeBorder);
 
     HMENU cornerMenu = CreatePopupMenu();
-    addToggle(cornerMenu, IDM_CORNER_ROUND,   L"Round (Linux / Win11)", g_cfg.cornerStyle == 2);
+    addToggle(cornerMenu, IDM_CORNER_ROUND,   L"Round (Win10 + Win11)", g_cfg.cornerStyle == 2);
     addToggle(cornerMenu, IDM_CORNER_SMALL,   L"Round Small",           g_cfg.cornerStyle == 3);
     addToggle(cornerMenu, IDM_CORNER_SHARP,   L"Sharp (i3 / Hyprland)", g_cfg.cornerStyle == 1);
     addToggle(cornerMenu, IDM_CORNER_DEFAULT, L"System Default",        g_cfg.cornerStyle == 0);
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cornerMenu), L"Window Corners (Win11)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cornerMenu), L"Window Corners");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_RETILE_NOW, L"Retile Now (Alt+Shift+R)");
@@ -1254,13 +1439,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HandleDragMove();
         return 0;
 
-    case WM_APP_DRAG_END:
+    case WM_APP_DRAG_END: {
+        HWND finished = g_dragHwnd;
         g_dragHwnd = nullptr;
         if (g_wobble.active) {
             g_wobble.settling = true;
             g_wobble.releaseTick = GetTickCount64();
+        } else if (finished && IsWindow(finished)) {
+            ApplyCornerStyleToWindow(finished);
+            if (g_cfg.autoTiling) {
+                SaveConfig();
+                TileMonitor(MonitorFromWindow(finished, MONITOR_DEFAULTTONEAREST));
+            }
         }
         return 0;
+    }
 
     case WM_APP_LOWER_WIN: {
         HWND target = reinterpret_cast<HWND>(wp);
@@ -1431,11 +1624,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RegisterHotkeys(g_msgWnd);
     UpdateActiveBorder(GetForegroundWindow());
 
-    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
-    g_evShow    = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    g_evDestroy = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    g_evFg      = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    g_evMin     = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_mouseHook  = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
+    g_evShow     = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_evDestroy  = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_evFg       = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_evMin      = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_evMoveSize = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_evLocChange= SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     if (g_cfg.autoTiling) TileAllMonitors();
 
@@ -1446,11 +1641,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     FinishWobble();
-    if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
-    if (g_evShow)    UnhookWinEvent(g_evShow);
-    if (g_evDestroy) UnhookWinEvent(g_evDestroy);
-    if (g_evFg)      UnhookWinEvent(g_evFg);
-    if (g_evMin)     UnhookWinEvent(g_evMin);
+    if (g_mouseHook)   UnhookWindowsHookEx(g_mouseHook);
+    if (g_evShow)      UnhookWinEvent(g_evShow);
+    if (g_evDestroy)   UnhookWinEvent(g_evDestroy);
+    if (g_evFg)        UnhookWinEvent(g_evFg);
+    if (g_evMin)       UnhookWinEvent(g_evMin);
+    if (g_evMoveSize)  UnhookWinEvent(g_evMoveSize);
+    if (g_evLocChange) UnhookWinEvent(g_evLocChange);
     UnregisterHotkeys(g_msgWnd);
     RestoreFocusFollowsMouse();
     ResetAllBorders();
